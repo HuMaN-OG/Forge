@@ -1,5 +1,12 @@
 // backend/tests/test-unit.js
 const assert = require('node:assert');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-unit-test-'));
+process.env.SQLITE_DB_PATH = path.join(tmpDir, 'forge-unit.db');
+
 const { getDatabase } = require('../src/db/database');
 const { taskRepository, messageRepository } = require('../src/db/repositories');
 const taskPlanner = require('../src/services/taskPlanner');

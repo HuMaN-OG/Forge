@@ -1,8 +1,14 @@
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+# Provide isolated test configuration before importing src.config / src.main
+os.environ.setdefault("FORGE_AUTOMATION_TOKEN", "pytest-isolated-automation-token-24-chars-min")
+os.environ.setdefault("WORKSPACE_DIR", tempfile.mkdtemp(prefix="forge_pytest_sandbox_"))
+
 import pytest
 from fastapi.testclient import TestClient
-import sys
-import os
-from pathlib import Path
 
 # Add automation directory to sys.path
 automation_dir = Path(__file__).resolve().parent.parent

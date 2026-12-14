@@ -33,6 +33,7 @@ jobs:
       - run: npm ci
       - run: node --check src/server.js
       - run: node tests/test-unit.js
+      - run: npm test
   python-syntax:
     runs-on: ubuntu-latest
     steps:

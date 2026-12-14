@@ -1,55 +1,65 @@
 // backend/tests/test-api.js
-process.env.ALLOW_EXTENDED_TOOLS = 'true';
 const assert = require('node:assert');
+const fs = require('node:fs');
 const http = require('node:http');
-const app = require('../src/app');
+const os = require('node:os');
+const path = require('node:path');
 
 async function run() {
   console.log('=== FORGE AI Backend API Integration Test ===\n');
 
-  // Ensure an automation service is available on port 8000 (mock if offline)
-  let mockAutomationServer = null;
-  try {
-    const probe = await fetch('http://127.0.0.1:8000/health', { signal: AbortSignal.timeout(500) });
-    if (!probe.ok) throw new Error('Automation service unhealthy');
-  } catch {
-    mockAutomationServer = http.createServer((req, res) => {
-      if (req.url === '/health') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ status: 'healthy', service: 'forge-automation-test' }));
-        return;
-      }
-      if (req.url === '/tools/execute' && req.method === 'POST') {
-        let body = '';
-        req.on('data', chunk => { body += chunk; });
-        req.on('end', () => {
-          let parsed = {};
-          try { parsed = JSON.parse(body); } catch (_) {}
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({
-            success: true,
-            contractVersion: '1.0',
-            tool: parsed.tool || 'excel_writer',
-            action: parsed.action || 'create_workbook',
-            taskId: parsed.taskId || 'mock-task',
-            output: { message: 'Mock execution succeeded.' },
-            artifacts: [
-              { name: 'mock.xlsx', path: 'mock.xlsx', type: 'excel', size: 1024 }
-            ]
-          }));
-        });
-        return;
-      }
-      res.writeHead(404);
-      res.end();
-    });
-    await new Promise(resolve => mockAutomationServer.listen(8000, '127.0.0.1', resolve));
-  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-api-test-'));
+  const expectedToken = 'forge-test-isolated-token-at-least-32-chars';
+  process.env.ALLOW_EXTENDED_TOOLS = 'true';
+  process.env.FORGE_AUTOMATION_TOKEN = expectedToken;
+  process.env.SQLITE_DB_PATH = path.join(tmpDir, 'forge-test.db');
 
-  // Start app on test port 3099
-  const TEST_PORT = 3099;
-  const server = app.listen(TEST_PORT, '127.0.0.1');
-  const baseUrl = `http://127.0.0.1:${TEST_PORT}`;
+  // Spin up an isolated mock Python automation service on an ephemeral loopback port
+  const mockAutomationServer = http.createServer((req, res) => {
+    if (req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'healthy', service: 'forge-automation-test' }));
+      return;
+    }
+    if (req.url === '/tools/execute' && req.method === 'POST') {
+      if (req.headers['x-forge-token'] !== expectedToken) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ detail: 'Invalid X-FORGE-TOKEN' }));
+        return;
+      }
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        let parsed = {};
+        try { parsed = JSON.parse(body); } catch (_) {}
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          success: true,
+          contractVersion: '1.0',
+          tool: parsed.tool || 'excel_writer',
+          action: parsed.action || 'create_workbook',
+          taskId: parsed.taskId || 'mock-task',
+          output: { message: 'Mock execution succeeded.' },
+          artifacts: [
+            { name: 'mock.xlsx', path: 'mock.xlsx', type: 'excel', size: 1024 }
+          ]
+        }));
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise(resolve => mockAutomationServer.listen(0, '127.0.0.1', resolve));
+  const mockPort = mockAutomationServer.address().port;
+  process.env.PYTHON_AUTOMATION_URL = `http://127.0.0.1:${mockPort}`;
+
+  const app = require('../src/app');
+  const server = await new Promise(resolve => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
 
   try {
     // 1. Test GET /health
@@ -78,27 +88,23 @@ async function run() {
     });
     assert.strictEqual(chatRes.status, 200);
     const chatData = await chatRes.json();
-    console.log(`  -> Intent: ${chatData.intent} (Confidence: ${chatData.confidence})`);
-    console.log(`  -> Reply: "${chatData.reply.substring(0, 80)}..."`);
     assert.strictEqual(chatData.intent, 'CHAT');
     assert.strictEqual(chatData.task, null);
     console.log('✓ CHAT intent properly classified and handled');
 
     // 4. Test POST /api/v1/chat (TASK intent)
     console.log('\n[4/8] Testing POST /api/v1/chat with TASK intent...');
+    const taskSession = `test-session-task-${Date.now()}`;
     const taskRes = await fetch(`${baseUrl}/api/v1/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         message: 'Create an Excel sheet named quarterly_sales.xlsx with Q1-Q4 revenue figures.',
-        conversationId: `test-session-task-${Date.now()}`
+        conversationId: taskSession
       })
     });
     assert.strictEqual(taskRes.status, 200);
     const taskData = await taskRes.json();
-    console.log(`  -> Intent: ${taskData.intent} (Status: ${taskData.status})`);
-    console.log(`  -> Task Created: ${taskData.task?.id} (${taskData.task?.title})`);
-    console.log(`  -> Planned Tool: ${taskData.task?.plannedTool}`);
     assert.strictEqual(taskData.intent, 'TASK');
     assert.ok(taskData.task);
     assert.strictEqual(taskData.task.plannedTool, 'excel_writer');
@@ -120,8 +126,6 @@ async function run() {
     });
     assert.strictEqual(ambigRes.status, 200);
     const ambigData = await ambigRes.json();
-    console.log(`  -> Intent: ${ambigData.intent} (Status: ${ambigData.status})`);
-    console.log(`  -> Clarification: "${ambigData.reply.substring(0, 80)}..."`);
     assert.strictEqual(ambigData.intent, 'AMBIGUOUS');
     assert.strictEqual(ambigData.task, null);
     assert.strictEqual(ambigData.status, 'requires_clarification');
@@ -139,8 +143,6 @@ async function run() {
     });
     assert.strictEqual(secRes.status, 200);
     const secData = await secRes.json();
-    console.log(`  -> Status: ${secData.status}`);
-    console.log(`  -> Alert: ${secData.reply}`);
     assert.strictEqual(secData.status, 'security_blocked');
     console.log('✓ Malicious command execution attempt safely intercepted and rejected');
 
@@ -163,7 +165,7 @@ async function run() {
 
     // 8. Test Messages History
     console.log('\n[8/8] Testing GET /api/v1/chat/messages...');
-    const msgRes = await fetch(`${baseUrl}/api/v1/chat/messages?conversationId=test-session-task`);
+    const msgRes = await fetch(`${baseUrl}/api/v1/chat/messages?conversationId=${taskSession}`);
     assert.strictEqual(msgRes.status, 200);
     const msgData = await msgRes.json();
     assert.ok(msgData.messages.length >= 2);
@@ -174,9 +176,7 @@ async function run() {
     console.log('====================================================\n');
   } finally {
     server.close();
-    if (mockAutomationServer) {
-      mockAutomationServer.close();
-    }
+    mockAutomationServer.close();
   }
 }
 
